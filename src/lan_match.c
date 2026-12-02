@@ -3,26 +3,21 @@
  *
  * On FPSChallenge's own servers the orchestrator starts cod_lnxded with "+match create <id>"
  * and cod1plus.c fetches the match (teams, roster, api_url) before the first frame. At a LAN
- * the servers are local and run all day, match after match: an admin binds the running server
- * to the next match instead.
+ * the servers are local and run all day, match after match: the players bind the running
+ * server to their match themselves.
  *
- *   ./lan.cfg (next to matchdata.cfg, re-read when it changes):
- *       lan_mode     1                         the chat commands are on from the start
- *       lan_admins   "login1,login2,ip:192.168.1.20"
- *                                              who may use them: FPSChallenge logins (the
- *                                              `login` the 1.6X client sends) or client IPs
- *       lan_api_base "http://..."              optional: another FPSChallenge API (tests)
+ *   LAN mode = the server cvar lan_mode (created at 0 by this module, so `rcon lan_mode 1`
+ *   works as typed; `set lan_mode 1` in the server config turns it on from the start).
  *
- *   In the game, admins only (say or say_team):
- *       !startlanmatch / !stoplanmatch         LAN mode on / off for this server
- *       !match <id>                            fetch match <id> from FPSChallenge, bind to it:
- *                                              teams, roster, results posted to that match
- *       !match                                 which match is bound
- *       !endmatch                              unbind (matchdata.cfg kept as matchdata.cfg.<id>.done)
+ *   In the game, ANYBODY while lan_mode is 1 (say or say_team; ignored otherwise):
+ *       !match <id>    fetch match <id> from FPSChallenge, bind this server to it: teams,
+ *                      roster, results posted to that match
+ *       !match         which match is bound
+ *       !endmatch      unbind (matchdata.cfg kept as matchdata.cfg.<id>.done)
+ *   By rcon:   rcon set cod1x_match <id> | end    (works whatever lan_mode is)
  *
- *   By rcon (the rcon password is enough):
- *       rcon set cod1x_lan 1|0                 LAN mode on / off
- *       rcon set cod1x_match <id>|end          bind / unbind (implies LAN mode)
+ *   ./lan.cfg (optional, re-read when it changes): lan_api_base "http://..." = another
+ *   FPSChallenge API (tests); default COD1PLUS_API_BASE, else fpschallenge.eu.
  *
  * The chat is read where the PAM's events already are, in games_mp.log (say;<guid>;<slot>;
  * <name>;\x15<text>), by the log tailer thread - which also does the HTTP fetch, so the game
@@ -44,35 +39,25 @@
 #include <sys/stat.h>
 
 #include "lan_match.h"
-#include "match_stats.h"     /* cod1plus_client_uuid */
 
 #define TAG "[lan]"
 #define LAN_CFG_PATH "./lan.cfg"
 
 #define VA_SV_SEND_SERVER_COMMAND 0x080920de   /* (client_t *cl or NULL = all, int, fmt, ...) */
-#define VA_SVS_CLIENTS            0x083ccd90   /* client_t *svs.clients */
-#define CLIENT_SIZE               0x5a9b4
-#define C_STATE                   0x00000      /* >= 2 connected */
-#define C_ADDR_TYPE               0x52948      /* netchan.remoteAddress.type: 4 = NA_IP */
-#define C_ADDR_IP                 0x5294c      /* ... its 4 address bytes */
-#define NA_IP                     4
-#define MAX_SLOTS                 64
-
 #define RVA_CVAR_STRING           0x067b78     /* trap_Cvar_VariableStringBuffer(name, buf, size) */
+#define RVA_TRAP_CVAR_SET         0x067ad7     /* trap_Cvar_Set(name, value) */
 #define RVA_LEVEL                 0x18f220
 #define L_TIME                    0x1e8
 
 typedef void (*sv_send_server_command_t)(void *cl, int type, const char *fmt, ...);
 typedef void (*cvar_string_t)(const char *name, char *buf, int size);
+typedef void (*cvar_set_t)(const char *name, const char *value);
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* lan.cfg */
-static time_t g_cfg_mtime = -1;
-static int    g_file_lan_mode;
-static char   g_admins[1024];
-static char   g_api_base[256];
-static int    g_lan_on;                 /* lan.cfg, !startlanmatch or rcon */
+static time_t       g_cfg_mtime = -1;
+static char         g_api_base[256];
+static volatile int g_lan_on;           /* the lan_mode cvar (game thread writes, tailer reads) */
 
 /* replies: tailer -> game thread */
 #define MSGQ 8
@@ -86,7 +71,8 @@ static int  g_req_pending;
 /* game thread */
 static uintptr_t g_base;
 static int       g_next_ms;
-static char      g_last_lan_cvar[16] = "\x01", g_last_match_cvar[64] = "\x01";
+static int       g_lan_seen = -1;       /* lan_mode as last read, -1 = never */
+static char      g_last_match_cvar[64] = "\x01";
 
 const char *lan_match_api_base(void) { return g_api_base; }
 
@@ -108,7 +94,7 @@ static void reply(const char *fmt, ...)
     pthread_mutex_unlock(&g_lock);
 }
 
-/* ------------------------------------------------------------------ lan.cfg */
+/* ------------------------------------------------------------------ lan.cfg (optional) */
 static void trim(char *s)
 {
     size_t n = strlen(s);
@@ -123,20 +109,14 @@ static void load_config(void)
 {
     struct stat st;
     if (stat(LAN_CFG_PATH, &st) != 0) {
-        if (g_cfg_mtime != 0) {            /* gone (or never there): nothing from the file */
-            g_cfg_mtime = 0;
-            g_file_lan_mode = 0;
-            g_admins[0] = 0;
-            g_api_base[0] = 0;
-        }
+        if (g_cfg_mtime != 0) { g_cfg_mtime = 0; g_api_base[0] = 0; }
         return;
     }
     if (st.st_mtime == g_cfg_mtime) return;
     g_cfg_mtime = st.st_mtime;
     FILE *f = fopen(LAN_CFG_PATH, "r");
     if (!f) return;
-    int mode = 0;
-    char admins[1024] = "", api[256] = "", line[1200];
+    char api[256] = "", line[1200];
     while (fgets(line, sizeof(line), f)) {
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
@@ -145,48 +125,12 @@ static void load_config(void)
         if (!*sp) continue;
         *sp++ = 0;
         trim(sp);
-        if (!strcasecmp(p, "lan_mode")) mode = atoi(sp) != 0;
-        else if (!strcasecmp(p, "lan_admins")) snprintf(admins, sizeof(admins), "%s", sp);
-        else if (!strcasecmp(p, "lan_api_base")) snprintf(api, sizeof(api), "%s", sp);
+        if (!strcasecmp(p, "lan_api_base")) snprintf(api, sizeof(api), "%s", sp);
     }
     fclose(f);
-    g_file_lan_mode = mode;
-    snprintf(g_admins, sizeof(g_admins), "%s", admins);
     snprintf(g_api_base, sizeof(g_api_base), "%s", api);
-    if (mode) g_lan_on = 1;
-    printf("%s lan.cfg: LAN mode %s, admins \"%s\"%s%s\n", TAG, mode ? "on" : "off", admins,
-           api[0] ? ", API " : "", api);
+    printf("%s lan.cfg: API %s\n", TAG, api[0] ? api : "(default)");
     fflush(stdout);
-}
-
-/* ------------------------------------------------------------------ admins */
-static int client_ip(int slot, char *out, size_t sz)
-{
-    const char *clients = *(const char *const *)VA_SVS_CLIENTS;
-    if (!clients || slot < 0 || slot >= MAX_SLOTS) return 0;
-    const char *c = clients + (size_t)slot * CLIENT_SIZE;
-    if (*(const int *)(c + C_STATE) < 2 || *(const int *)(c + C_ADDR_TYPE) != NA_IP) return 0;
-    const unsigned char *ip = (const unsigned char *)(c + C_ADDR_IP);
-    snprintf(out, sz, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
-    return 1;
-}
-
-static int is_admin(int slot)
-{
-    char login[64] = "", ip[32] = "", list[1024];
-    cod1plus_client_uuid(slot, login, sizeof(login));
-    client_ip(slot, ip, sizeof(ip));
-    snprintf(list, sizeof(list), "%s", g_admins);
-    for (char *tok = strtok(list, ","); tok; tok = strtok(NULL, ",")) {
-        trim(tok);
-        if (!*tok) continue;
-        if (!strncasecmp(tok, "ip:", 3)) {
-            if (ip[0] && !strcmp(tok + 3, ip)) return 1;
-        } else if (login[0] && !strcasecmp(tok, login)) {
-            return 1;
-        }
-    }
-    return 0;
 }
 
 /* ------------------------------------------------------------------ commands */
@@ -214,56 +158,38 @@ static void do_unbind(void)
     reply("%s", msg);
 }
 
-static void command(int slot, const char *name, const char *text)
+static void command(const char *name, const char *text)
 {
     char cmd[32] = "", arg[64] = "";
-    if (text[0] != '!') return;
+    if (!g_lan_on || text[0] != '!') return;                 /* not a LAN server: not ours */
     sscanf(text + 1, "%31s %63s", cmd, arg);
-    if (strcasecmp(cmd, "startlanmatch") && strcasecmp(cmd, "stoplanmatch") &&
-        strcasecmp(cmd, "match") && strcasecmp(cmd, "endmatch"))
-        return;                                              /* not ours (PAM, plugins...) */
-    if (!g_admins[0]) {
-        reply("%s: no admin set in lan.cfg (lan_admins) - use rcon cod1x_match <id>", name);
-        return;
+    if (!strcasecmp(cmd, "endmatch")) {
+        printf("%s !endmatch from %s\n", TAG, name);
+        do_unbind();
+    } else if (!strcasecmp(cmd, "match")) {
+        if (!arg[0]) {
+            char msg[200];
+            cod1plus_match_status(msg, sizeof(msg));
+            reply("%s", msg);
+        } else {
+            printf("%s !match %s from %s\n", TAG, arg, name);
+            do_bind(arg);
+        }
     }
-    if (!is_admin(slot)) {
-        reply("%s: !%s is for the LAN admins", name, cmd);
-        printf("%s refused !%s from slot %d (%s): not in lan_admins\n", TAG, cmd, slot, name);
-        return;
-    }
-    if (!strcasecmp(cmd, "startlanmatch")) {
-        g_lan_on = 1;
-        reply("LAN mode ON - !match <id> binds this server to a FPSChallenge match");
-        return;
-    }
-    if (!strcasecmp(cmd, "stoplanmatch")) {
-        g_lan_on = 0;
-        reply("LAN mode OFF%s", g_file_lan_mode ? " (lan.cfg turns it back on when it changes)" : "");
-        return;
-    }
-    if (!g_lan_on) { reply("LAN mode is off - !startlanmatch first"); return; }
-    if (!strcasecmp(cmd, "endmatch")) { do_unbind(); return; }
-    if (!arg[0]) {
-        char msg[200];
-        cod1plus_match_status(msg, sizeof(msg));
-        reply("%s", msg);
-        return;
-    }
-    do_bind(arg);
 }
 
 /* "  12:34 say;<guid>;<slot>;<name>;\x15<text>" (also say_team / sayteam) */
 void lan_match_log_line(const char *line)
 {
+    if (!g_lan_on) return;
     const char *p = line;
     while (*p == ' ') p++;
     while (isdigit((unsigned char)*p) || *p == ':') p++;
     while (*p == ' ') p++;
     if (strncmp(p, "say;", 4) && strncmp(p, "sayteam;", 8) && strncmp(p, "say_team;", 9)) return;
     p = strchr(p, ';') + 1;                        /* guid */
-    p = strchr(p, ';');
+    p = strchr(p, ';');                            /* slot */
     if (!p) return;
-    const int slot = atoi(p + 1);
     p = strchr(p + 1, ';');                        /* name;text */
     if (!p) return;
     p++;
@@ -278,9 +204,9 @@ void lan_match_log_line(const char *line)
     const char *t = sep + 1;
     size_t o = 0;
     for (; *t && *t != '\r' && *t != '\n' && o + 1 < sizeof(text); t++)
-        if ((unsigned char)*t >= 0x20) text[o++] = *t;  /* the \x15 marker and colour bytes out */
+        if ((unsigned char)*t >= 0x20) text[o++] = *t;  /* the \x15 marker out */
     text[o] = 0;
-    if (text[0] == '!') command(slot, name, text);
+    if (text[0] == '!') command(name, text);
 }
 
 void lan_match_poll(void)
@@ -301,8 +227,12 @@ void lan_match_poll(void)
 /* ------------------------------------------------------------------ game thread */
 void lan_match_game_init(uintptr_t game_base)
 {
+    char v[16] = "";
     g_base = game_base;
     g_next_ms = 0;
+    /* lan_mode must EXIST for `rcon lan_mode 1` (a cvar name as a command) to work */
+    ((cvar_string_t)(g_base + RVA_CVAR_STRING))("lan_mode", v, sizeof(v));
+    if (!v[0]) ((cvar_set_t)(g_base + RVA_TRAP_CVAR_SET))("lan_mode", "0");
 }
 
 void lan_match_frame(void)
@@ -318,24 +248,26 @@ void lan_match_frame(void)
         pthread_mutex_unlock(&g_lock);
         ((sv_send_server_command_t)VA_SV_SEND_SERVER_COMMAND)(NULL, 0, "h \"\x15%s\"", text);
     }
-    /* rcon: cod1x_lan / cod1x_match, once a second */
+    /* lan_mode and rcon cod1x_match, once a second */
     const int now = *(const int *)(g_base + RVA_LEVEL + L_TIME);
     if (now < g_next_ms && g_next_ms - now < 5000) return;
     g_next_ms = now + 1000;
     char lan[16] = "", match[64] = "";
-    ((cvar_string_t)(g_base + RVA_CVAR_STRING))("cod1x_lan", lan, sizeof(lan));
+    ((cvar_string_t)(g_base + RVA_CVAR_STRING))("lan_mode", lan, sizeof(lan));
     ((cvar_string_t)(g_base + RVA_CVAR_STRING))("cod1x_match", match, sizeof(match));
-    if (g_last_lan_cvar[0] != '\x01' && strcmp(lan, g_last_lan_cvar) != 0 && lan[0]) {
-        g_lan_on = atoi(lan) != 0;
-        reply("LAN mode %s (rcon)", g_lan_on ? "ON" : "OFF");
+    const int on = atoi(lan) != 0;
+    if (on != g_lan_seen) {
+        g_lan_on = on;
+        if (g_lan_seen >= 0 || on)
+            reply(on ? "LAN mode ON - type !match <id> to bind this server to your FPSChallenge match"
+                     : "LAN mode OFF");
+        g_lan_seen = on;
     }
     if (g_last_match_cvar[0] != '\x01' && strcmp(match, g_last_match_cvar) != 0 && match[0]) {
-        g_lan_on = 1;
         pthread_mutex_lock(&g_lock);
         snprintf(g_req_match, sizeof(g_req_match), "%s", match);
         g_req_pending = 1;
         pthread_mutex_unlock(&g_lock);
     }
-    snprintf(g_last_lan_cvar, sizeof(g_last_lan_cvar), "%s", lan);
     snprintf(g_last_match_cvar, sizeof(g_last_match_cvar), "%s", match);
 }
