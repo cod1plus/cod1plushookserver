@@ -1959,6 +1959,7 @@ int cod1plus_bind_match(const char *id, char *msg, size_t msz) {
     }
     memset(&tmp, 0, sizeof(tmp));
     if (cfg_load(&tmp, side) != 0 || !tmp.team1_name[0] || !tmp.team2_name[0] || strcmp(tmp.match_id, "0") == 0) {
+        unlink(side);
         snprintf(msg, msz, "match %s: no teams in FPSChallenge's answer - not bound", id);
         return -1;
     }
