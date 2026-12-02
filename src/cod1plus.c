@@ -41,6 +41,7 @@
 #include "pure_extra.h"
 #include "match_stats.h"
 #include "match_teams.h"
+#include "lan_match.h"
 
 #define COD1PLUS_TAG    "[cod1plus]"
 
@@ -252,6 +253,8 @@ static void cfg_set(match_config_t *c, const char *key, const char *val) {
     }
 }
 
+static void default_logfile(char *out, size_t sz);
+
 static int cfg_load(match_config_t *c, const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) {
@@ -268,26 +271,7 @@ static int cfg_load(match_config_t *c, const char *path) {
     strncpy(c->format,   "BO1",             sizeof(c->format)-1);
     strncpy(c->mr,       "MR12",            sizeof(c->mr)-1);
     strncpy(c->api_url,  "https://fpschallenge.eu/api/v2/cod1/match/", sizeof(c->api_url)-1);
-    char fs_homepath[256] = {0};
-    parse_cmdline_fs_homepath(fs_homepath, sizeof(fs_homepath));
-    if (fs_homepath[0]) {
-        /* When a mod is loaded (fs_game set), CoD1 writes the g_log into the MOD dir,
-         * not main/ — that's where PAM's [STATS_EVENT] lands. Verified in-tree:
-         * __rPAMv115b5/games_mp.log = 532 events vs main/games_mp.log = 15. Fall back
-         * to main/ only for a vanilla (no fs_game) server. Override any time via the
-         * cod1plus_logfile key in matchdata.cfg. */
-        char fs_game[128] = {0};
-        parse_cmdline_fs_game(fs_game, sizeof(fs_game));
-        const char *logdir = fs_game[0] ? fs_game : "main";
-        snprintf(c->logfile, sizeof(c->logfile), "%s/%s/games_mp.log", fs_homepath, logdir);
-    } else {
-        /* CoD1 defaults to $HOME/.callofduty when fs_homepath not set on cmdline */
-        const char *home = getenv("HOME");
-        if (home && home[0])
-            snprintf(c->logfile, sizeof(c->logfile), "%s/.callofduty/main/games_mp.log", home);
-        else
-            strncpy(c->logfile, "./games_mp.log", sizeof(c->logfile)-1);
-    }
+    default_logfile(c->logfile, sizeof(c->logfile));
 
     char line[512];
     char key[128], val[256];
@@ -435,6 +419,20 @@ static int parse_team_players(const char *json, const char *team_key, int team_i
     return 1;
 }
 
+/* FPSChallenge's API: lan.cfg lan_api_base, else COD1PLUS_API_BASE, else fpschallenge.eu.
+ * The match fetch AND the api_url written into matchdata.cfg use it (before 2026-12-02 the
+ * api_url was always fpschallenge.eu, whatever API the match came from). */
+static const char *api_base(void) {
+    const char *b = lan_match_api_base();
+    if (b && *b) return b;
+    b = getenv("COD1PLUS_API_BASE");
+    return (b && *b) ? b : "https://fpschallenge.eu/api/v2";
+}
+static const char *api_game(void) {
+    const char *g = getenv("COD1PLUS_GAME");
+    return (g && *g) ? g : "cod1";
+}
+
 static int write_matchdata_cfg_from_json(const char *json, const char *path) {
     if (!json || !path) return -1;
     match_config_t c = {0};
@@ -535,7 +533,7 @@ static int write_matchdata_cfg_from_json(const char *json, const char *path) {
     fprintf(f, "set cod1plus_half_round     \"12\"\n");
     fprintf(f, "set cod1plus_score_limit    \"13\"\n");
     fprintf(f, "set cod1plus_round_limit    \"24\"\n\n");
-    fprintf(f, "set cod1plus_api_url        \"https://fpschallenge.eu/api/v2/cod1/match/%s\"\n", c.match_id);
+    fprintf(f, "set cod1plus_api_url        \"%s/%s/match/%s\"\n", api_base(), api_game(), c.match_id);
     if (c.map[0]) fprintf(f, "set cod1plus_map            \"%s\"\n\n", c.map);
     for (int i = 0; i < c.num_players; i++) {
         fprintf(f, "set cod1plus_player%d        \"%s,%s,%d\"\n",
@@ -657,6 +655,31 @@ static void parse_cmdline_fs_homepath(char *out, size_t sz) {
  * fs_homepath/<fs_game>/ when a mod is loaded, NOT main/. */
 static void parse_cmdline_fs_game(char *out, size_t sz) {
     if (cmdline_value_after("fs_game", out, sz) != 0) out[0] = 0;
+}
+
+/* the g_log (games_mp.log) this server writes: <fs_homepath>/<fs_game or main>/games_mp.log,
+ * else ~/.callofduty/main - cfg_load's choice, also the tailer's when no match config exists */
+static void default_logfile(char *out, size_t sz) {
+    char fs_homepath[256] = {0};
+    parse_cmdline_fs_homepath(fs_homepath, sizeof(fs_homepath));
+    if (fs_homepath[0]) {
+        /* When a mod is loaded (fs_game set), CoD1 writes the g_log into the MOD dir,
+         * not main/ — that's where PAM's [STATS_EVENT] lands. Verified in-tree:
+         * __rPAMv115b5/games_mp.log = 532 events vs main/games_mp.log = 15. Fall back
+         * to main/ only for a vanilla (no fs_game) server. Override any time via the
+         * cod1plus_logfile key in matchdata.cfg. */
+        char fs_game[128] = {0};
+        parse_cmdline_fs_game(fs_game, sizeof(fs_game));
+        const char *logdir = fs_game[0] ? fs_game : "main";
+        snprintf(out, sz, "%s/%s/games_mp.log", fs_homepath, logdir);
+    } else {
+        /* CoD1 defaults to $HOME/.callofduty when fs_homepath not set on cmdline */
+        const char *home = getenv("HOME");
+        if (home && home[0])
+            snprintf(out, sz, "%s/.callofduty/main/games_mp.log", home);
+        else
+            strncpy(out, "./games_mp.log", sz-1);
+    }
 }
 
 static int parse_cmdline_maxclients(void) {
@@ -1765,14 +1788,9 @@ static int http_get_url(const char *url, char *resp, size_t resp_sz) {
     return 0;
 }
 
-static int fetch_match_setup(const char *match_id) {
-    const char *api_base = getenv("COD1PLUS_API_BASE");
-    const char *game = getenv("COD1PLUS_GAME");
-    if (!api_base || !*api_base) api_base = "https://fpschallenge.eu/api/v2";
-    if (!game || !*game) game = "cod1";
-
+static int fetch_match_setup(const char *match_id, const char *path) {
     char url[512];
-    snprintf(url, sizeof(url), "%s/%s/match/%s", api_base, game, match_id);
+    snprintf(url, sizeof(url), "%s/%s/match/%s", api_base(), api_game(), match_id);
 
     printf("%s Fetching match config from FPSChallenge for match %s...\n",
            COD1PLUS_TAG, match_id);
@@ -1783,7 +1801,7 @@ static int fetch_match_setup(const char *match_id) {
         return -1;
     }
 
-    if (write_matchdata_cfg_from_json(resp, CFG_PATH) == 0) {
+    if (write_matchdata_cfg_from_json(resp, path) == 0) {
         printf("%s Match config fetched and written to matchdata.cfg\n", COD1PLUS_TAG);
         return 0;
     }
@@ -1867,7 +1885,11 @@ static void *log_tailer_thread(void *arg) {
         /* Still tail the log, will build payload without config */
     }
 
-    const char *logpath = g_cfg.logfile[0] ? g_cfg.logfile : "./qconsole.log";
+    /* no match config at all (a LAN server waiting for !match): the same g_log path
+     * cfg_load would have chosen, so the chat and the first bound match's events are read */
+    static char deflog[256];
+    if (!g_cfg.logfile[0]) default_logfile(deflog, sizeof(deflog));
+    const char *logpath = g_cfg.logfile[0] ? g_cfg.logfile : (deflog[0] ? deflog : "./qconsole.log");
     printf("%s Tailing '%s' for [STATS_EVENT] lines...\n", COD1PLUS_TAG, logpath);
     match_state_load();      /* BO3 / BO5: maps already played before a restart */
 
@@ -1876,6 +1898,7 @@ static void *log_tailer_thread(void *arg) {
 
     while (1) {
         sleep(1);
+        lan_match_poll();        /* lan.cfg, rcon cod1x_match / cod1x_lan */
 
         /* (Re)open the log file */
         if (!f) {
@@ -1901,7 +1924,9 @@ static void *log_tailer_thread(void *arg) {
         char line[8192];
         while (fgets(line, sizeof(line), f)) {
             static char payload[65536];
+            lan_match_log_line(line);                       /* !match <id> & co (LAN mode) */
             if (!process_log_line(line, payload, sizeof(payload))) continue;
+            if (!g_cfg.loaded) continue;                    /* no match bound: nothing to report */
             printf("%s Sending payload (%zu bytes) to %s\n",
                    COD1PLUS_TAG, strlen(payload), g_cfg.api_url);
             printf("%s Payload: %s\n", COD1PLUS_TAG, payload);
@@ -1913,6 +1938,73 @@ static void *log_tailer_thread(void *arg) {
         last_pos = ftell(f);
     }
     return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* LAN mode (lan_match.c): bind the running server to a match           */
+/* ------------------------------------------------------------------ */
+
+/* Fetch match <id>, check it, then make it THE match of this server: matchdata.cfg replaced
+ * (the fetch goes to a side file first: an unknown id must not wipe a good binding), g_cfg
+ * reloaded, side tracker / BO3 counters / last event reset, team names republished.
+ * Tailer thread. The other threads read g_cfg without a lock: loaded drops to 0 during the
+ * copy (they check it), and every string array keeps its last byte 0 in both versions. */
+int cod1plus_bind_match(const char *id, char *msg, size_t msz) {
+    char side[512];
+    match_config_t tmp;
+    snprintf(side, sizeof(side), "%s.fetch", CFG_PATH);
+    if (fetch_match_setup(id, side) != 0) {
+        snprintf(msg, msz, "match %s: FPSChallenge did not answer (or does not know it)", id);
+        return -1;
+    }
+    memset(&tmp, 0, sizeof(tmp));
+    if (cfg_load(&tmp, side) != 0 || !tmp.team1_name[0] || !tmp.team2_name[0] || strcmp(tmp.match_id, "0") == 0) {
+        snprintf(msg, msz, "match %s: no teams in FPSChallenge's answer - not bound", id);
+        return -1;
+    }
+    if (rename(side, CFG_PATH) != 0) {
+        snprintf(msg, msz, "match %s: cannot write %s", id, CFG_PATH);
+        return -1;
+    }
+    g_cfg.loaded = 0;
+    __sync_synchronize();
+    memcpy(&g_cfg, &tmp, sizeof(g_cfg));             /* tmp.loaded = 1 */
+    side_tracker_reset(&g_cfg);
+    g_have_last_ev = 0;
+    g_map_counted = 0;
+    g_match_over = 0;
+    g_finished_maps = g_team1_won_maps = g_team2_won_maps = 0;
+    memset(g_finished_map_name, 0, sizeof(g_finished_map_name));
+    match_state_load();                              /* BO3 / BO5 already under way */
+    match_teams_request_reset();
+    printf("%s LAN: bound to match %s (%s vs %s, %s, %d players, results to %s)\n", COD1PLUS_TAG,
+           g_cfg.match_id, g_cfg.team1_name, g_cfg.team2_name, g_cfg.format, g_cfg.num_players, g_cfg.api_url);
+    snprintf(msg, msz, "match %s bound: ^5%s ^7vs ^5%s ^7(%s, %d players) - start it as usual",
+             g_cfg.match_id, g_cfg.team1_name, g_cfg.team2_name, g_cfg.format, g_cfg.num_players);
+    return 0;
+}
+
+void cod1plus_unbind_match(char *msg, size_t msz) {
+    char done[600];
+    if (!g_cfg.loaded) { snprintf(msg, msz, "no match bound"); return; }
+    snprintf(done, sizeof(done), "%s.%s.done", CFG_PATH, g_cfg.match_id);
+    rename(CFG_PATH, done);
+    g_cfg.loaded = 0;
+    g_cfg.api_url[0] = 0;                            /* nothing posted any more */
+    g_have_last_ev = 0;
+    match_teams_request_reset();
+    printf("%s LAN: match %s unbound (%s kept as %s)\n", COD1PLUS_TAG, g_cfg.match_id, CFG_PATH, done);
+    snprintf(msg, msz, "match %s unbound - this server reports to no match", g_cfg.match_id);
+}
+
+void cod1plus_match_status(char *msg, size_t msz) {
+    if (!g_cfg.loaded) { snprintf(msg, msz, "no match bound - !match <id>"); return; }
+    if (is_multi_map(&g_cfg))
+        snprintf(msg, msz, "match %s: ^5%s ^7vs ^5%s ^7(%s, maps %d-%d)", g_cfg.match_id,
+                 g_cfg.team1_name, g_cfg.team2_name, g_cfg.format, g_team1_won_maps, g_team2_won_maps);
+    else
+        snprintf(msg, msz, "match %s: ^5%s ^7vs ^5%s ^7(%s)", g_cfg.match_id,
+                 g_cfg.team1_name, g_cfg.team2_name, g_cfg.format);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1980,7 +2072,7 @@ COD1PLUS_CTOR static void init(void) {
             printf("%s Match ID from cmdline: %s\n", COD1PLUS_TAG, match_id);
             int ok = 0;
             for (int attempt = 1; attempt <= 10 && !ok; attempt++) {
-                if (fetch_match_setup(match_id) == 0) {
+                if (fetch_match_setup(match_id, CFG_PATH) == 0) {
                     ok = 1;
                 } else {
                     printf("%s FPSChallenge not reachable, retrying in 2s (%d/10)...\n",

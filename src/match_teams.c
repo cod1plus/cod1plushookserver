@@ -56,6 +56,9 @@ static int       g_published;          /* the cvars hold a match */
 static char      g_pub[5][136];        /* last values set: allies, axis, tag allies, tag axis, side */
 static int       g_last_side = -1;     /* 1 = team 1 on allies, for the log */
 static int       g_last_vote = -1;     /* the last decisive vote (kept through map restarts) */
+static volatile int g_reset_req;       /* lan_match.c bound / unbound a match (another thread) */
+
+void match_teams_request_reset(void) { g_reset_req = 1; }
 
 static int enabled(void)
 {
@@ -113,9 +116,25 @@ void match_teams_frame(void)
     if (now < g_next_ms && g_next_ms - now < 5000) return;      /* a map restart winds time back */
     g_next_ms = now + 1000;
 
+    if (g_reset_req) {                                           /* a LAN bind / unbind */
+        g_reset_req = 0;
+        g_last_vote = -1;
+        g_last_side = -1;
+    }
     if (!cod1plus_match_team(1, n1, sizeof(n1), g1, sizeof(g1)) ||
-        !cod1plus_match_team(2, n2, sizeof(n2), g2, sizeof(g2)))
+        !cod1plus_match_team(2, n2, sizeof(n2), g2, sizeof(g2))) {
+        if (g_published) {                                       /* unbound: names off */
+            for (int i = 0; i < 5; i++) {
+                static const char *names[5] = { "cod1x_team_allies", "cod1x_team_axis",
+                                                "cod1x_tag_allies", "cod1x_tag_axis", "cod1x_team1_side" };
+                set_if_changed(i, names[i], "");
+            }
+            g_published = 0;
+            printf("%s no match any more: team names cleared\n", TAG);
+            fflush(stdout);
+        }
         return;                                                  /* no FPSChallenge match */
+    }
 
     for (int n = 0; n < MAX_SLOTS; n++) {
         const char *c = client_of(n);

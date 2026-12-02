@@ -17,4 +17,7 @@ int cod1plus_match_team(int t, char *name, size_t nsz, char *tag, size_t tsz);
 int cod1plus_match_team1_allies(void);
 int cod1plus_roster_team(const char *login, const char *name);
 
+/* another match was bound / the match was unbound (lan_match.c, any thread): vote again from scratch */
+void match_teams_request_reset(void);
+
 #endif

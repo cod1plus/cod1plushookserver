@@ -38,6 +38,7 @@
 #include "gear_force.h"
 #include "match_stats.h"
 #include "match_teams.h"
+#include "lan_match.h"
 
 #define TAG "[gear]"
 #define GAME_SO_NAME "game.mp.i386.so"
@@ -102,11 +103,13 @@ static int vmmain_wrapper(int cmd, int a0, int a1, int a2, int a3, int a4, int a
         }
         match_stats_game_init(g_game_base, a2, a3);   /* G_InitGame(levelTime, seed, restart, savepersist) */
         match_teams_game_init(g_game_base);           /* the FPSChallenge teams on each side, for the PAM */
+        lan_match_game_init(g_game_base);             /* LAN mode: !match <id>, rcon cod1x_match */
     }
     r = g_real_vmmain(cmd, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
     if (cmd == GAME_RUN_FRAME) {
         match_stats_frame();
         match_teams_frame();
+        lan_match_frame();
     }
     return r;
 }
