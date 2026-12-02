@@ -1,0 +1,21 @@
+# lan.cfg - LAN mode of cod1plus.so (src/lan_match.c). Copy as lan.cfg next to matchdata.cfg
+# (the server's working directory). Re-read when it changes: no restart needed.
+
+# 1 = the chat commands work from the start (else an admin types !startlanmatch, or rcon cod1x_lan 1)
+lan_mode 1
+
+# who may use the commands: FPSChallenge logins (the `login` the 1.6X client sends) and/or client
+# IPs, comma separated. Without any admin, only rcon can bind (rcon set cod1x_match <id>).
+lan_admins "your-fpschallenge-login,ip:192.168.1.20"
+
+# optional: another FPSChallenge API (tests). Default: COD1PLUS_API_BASE, else https://fpschallenge.eu/api/v2
+# lan_api_base "http://127.0.0.1:18080"
+
+# In the game (admins only):
+#   !match <id>    fetch match <id> from FPSChallenge and bind this server to it
+#                  (teams, roster, results posted to that match) - before the match starts
+#   !match         which match is bound
+#   !endmatch      unbind (matchdata.cfg kept as matchdata.cfg.<id>.done)
+#   !startlanmatch / !stoplanmatch   LAN mode on / off
+# By rcon: rcon set cod1x_match <id> | end,  rcon set cod1x_lan 1 | 0
+# A binding survives a restart: matchdata.cfg stays and is loaded at startup.
